@@ -6,6 +6,7 @@ package fgprof
 import (
 	"fmt"
 	"io"
+	"math"
 	"runtime"
 	"sort"
 	"strings"
@@ -49,9 +50,10 @@ func StartFull(w io.Writer, format Format, s Sample) func() error {
 	const hz = 99
 	ticker := time.NewTicker(time.Second / hz)
 	stopCh := make(chan struct{})
-
 	prof := &profiler{}
 	profile := newWallclockProfile(s)
+
+	var sampleCount int64
 
 	go func() {
 		defer ticker.Stop()
@@ -59,6 +61,8 @@ func StartFull(w io.Writer, format Format, s Sample) func() error {
 		for {
 			select {
 			case <-ticker.C:
+				sampleCount++
+
 				stacks := prof.GoroutineProfile()
 				profile.Add(stacks)
 			case <-stopCh:
@@ -71,7 +75,14 @@ func StartFull(w io.Writer, format Format, s Sample) func() error {
 		stopCh <- struct{}{}
 		endTime := time.Now()
 		profile.Ignore(prof.SelfFrames()...)
-		return profile.Export(w, format, hz, startTime, endTime)
+
+		// Compute actual sample rate in case, due to performance issues, we
+		// were not actually able to sample at the given hz. Converting
+		// everything to float avoids integers being rounded in the wrong
+		// direction and improves the correctness of times in profiles.
+		duration := endTime.Sub(startTime)
+		actualHz := float64(sampleCount) / (float64(duration) / 1e9)
+		return profile.Export(w, format, int(math.Round(actualHz)), startTime, endTime)
 	}
 }
 
@@ -81,6 +92,11 @@ type profiler struct {
 	stacks    []runtime.StackRecord
 	selfFrame *runtime.Frame
 }
+
+// nullTerminationWorkaround deals with a regression in go1.23, see:
+// - https://github.com/felixge/fgprof/issues/33
+// - https://go-review.googlesource.com/c/go/+/609815
+var nullTerminationWorkaround = runtime.Version() == "go1.23.0"
 
 // GoroutineProfile returns the stacks of all goroutines currently managed by
 // the scheduler. This includes both goroutines that are currently running
@@ -108,6 +124,11 @@ func (p *profiler) GoroutineProfile() []runtime.StackRecord {
 	// p.stacks dynamically as well, but let's not over-engineer this until we
 	// understand those cases better.
 	for {
+		if nullTerminationWorkaround {
+			for i := range p.stacks {
+				p.stacks[i].Stack0 = [32]uintptr{}
+			}
+		}
 		n, ok := runtime.GoroutineProfile(p.stacks)
 		if !ok {
 			p.stacks = make([]runtime.StackRecord, int(float64(n)*1.1))
@@ -197,6 +218,10 @@ nextStack:
 		}
 		stacks = append(stacks, ws)
 	}
+	// sort stacks by count to create stable output for testing purposes.
+	sort.Slice(stacks, func(i, j int) bool {
+		return stacks[i].count < stacks[j].count
+	})
 	return stacks
 }
 
@@ -225,6 +250,10 @@ func (p *wallclockProfile) exportPprof(hz int, startTime, endTime time.Time) *pr
 	}
 
 	prof := &profile.Profile{}
+	if hz == 0 {
+		return prof
+	}
+
 	m := &profile.Mapping{ID: 1, HasFunctions: true}
 	prof.Period = int64(1e9 / hz) // Number of nanoseconds between samples.
 	prof.TimeNanos = startTime.UnixNano()
