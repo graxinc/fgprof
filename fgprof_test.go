@@ -187,7 +187,10 @@ func BenchmarkStackCounter(b *testing.B) {
 func TestStartFull(t *testing.T) {
 	var buf bytes.Buffer
 	stop := StartFull(&buf, FormatPprof, Sample{Name: "contentions", Type: "delay"})
-	stop()
+	time.Sleep(100 * time.Millisecond) // need samples, otherwise an empty profile is exported
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
 
 	p, err := profile.ParseData(buf.Bytes())
 	if err != nil {
